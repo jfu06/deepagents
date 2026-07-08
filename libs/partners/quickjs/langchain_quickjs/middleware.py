@@ -40,7 +40,7 @@ from langchain_quickjs._ptc import (
     filter_tools_for_ptc,
     render_ptc_prompt,
 )
-from langchain_quickjs._repl import _Registry
+from langchain_quickjs._repl import EvalOutcome, _Registry
 from langchain_quickjs._snapshot import encode_snapshot, replay_snapshot_chain
 from langchain_quickjs._subagent import find_subagent_task_tool
 
@@ -115,6 +115,17 @@ def _resolve_thread_id(fallback: str) -> str:
     if thread_id is not None:
         return str(thread_id)
     return fallback
+
+
+def _lost_concurrent_eval(outcome: EvalOutcome | None) -> bool:
+    """Whether this invocation lost the in-flight race for the REPL slot.
+
+    The losing eval never ran on the context, so its `mode="call"`
+    cleanup must not `reset_repl` the shared slot — that would close the
+    QuickJS context out from under the sibling eval that owns it and
+    crash it mid-flight (`ValueError: already closed` on resume).
+    """
+    return outcome is not None and outcome.error_type == "ConcurrentEval"
 
 
 @beta()
@@ -286,13 +297,14 @@ class CodeInterpreterMiddleware(AgentMiddleware[REPLState, ContextT, ResponseT])
         ) -> ToolMessage:
             thread_id = _resolve_thread_id(fallback_id)
             repl = middleware._repl_for_eval(thread_id)
+            outcome = None
             try:
                 outcome = repl.eval_sync(
                     code,
                     outer_runtime=runtime,
                 )
             finally:
-                if middleware._mode == "call":
+                if middleware._mode == "call" and not _lost_concurrent_eval(outcome):
                     middleware._registry.reset_repl(thread_id)
             return _make_tool_message(outcome, runtime.tool_call_id)
 
@@ -302,6 +314,7 @@ class CodeInterpreterMiddleware(AgentMiddleware[REPLState, ContextT, ResponseT])
         ) -> ToolMessage:
             thread_id = _resolve_thread_id(fallback_id)
             repl = middleware._repl_for_eval(thread_id)
+            outcome = None
             try:
                 outcome = await repl.eval_async(
                     code,
@@ -309,7 +322,7 @@ class CodeInterpreterMiddleware(AgentMiddleware[REPLState, ContextT, ResponseT])
                     outer_loop=asyncio.get_running_loop(),
                 )
             finally:
-                if middleware._mode == "call":
+                if middleware._mode == "call" and not _lost_concurrent_eval(outcome):
                     middleware._registry.reset_repl(thread_id)
             return _make_tool_message(outcome, runtime.tool_call_id)
 
