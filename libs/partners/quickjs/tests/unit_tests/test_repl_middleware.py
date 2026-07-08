@@ -817,6 +817,74 @@ async def test_mode_call_resets_state_between_tool_calls() -> None:
         mw._registry.close()
 
 
+async def test_mode_call_concurrent_loser_does_not_reset_inflight_repl() -> None:
+    """An eval that loses the in-flight race must not reset the shared slot.
+
+    Regression: with `mode="call"` the losing eval's cleanup called
+    `reset_repl` and closed the QuickJS context out from under the
+    winning eval while it was parked on a PTC host call; the winner then
+    crashed with `ValueError: already closed` on resume. The loser must
+    surface `ConcurrentEval` and leave the slot alone; the winner must
+    complete normally.
+    """
+    from types import SimpleNamespace
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class _NoArgs(BaseModel):
+        pass
+
+    async def _gated(**_: Any) -> str:
+        entered.set()
+        await release.wait()
+        return "done"
+
+    gated_tool = StructuredTool.from_function(
+        name="gated",
+        description="Blocks until released.",
+        coroutine=_gated,
+        args_schema=_NoArgs,
+    )
+
+    mw = CodeInterpreterMiddleware(mode="call", ptc=["gated"])
+    try:
+        mw._prepare_for_call(SimpleNamespace(tools=[gated_tool]))
+        tool = mw.tools[0]
+        assert tool.coroutine is not None
+
+        def _runtime(call_id: str) -> ToolRuntime:
+            return ToolRuntime(
+                state={},
+                context={},
+                config={},
+                stream_writer=lambda _chunk: None,
+                tools=[tool],
+                tool_call_id=call_id,
+                store=None,
+            )
+
+        winner = asyncio.create_task(
+            tool.coroutine(
+                runtime=_runtime("call_winner"),
+                code="await tools.gated({})",
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=10.0)
+
+        loser = await tool.coroutine(
+            runtime=_runtime("call_loser"),
+            code="1 + 1",
+        )
+        assert 'type="ConcurrentEval"' in loser.content
+
+        release.set()
+        winner_msg = await asyncio.wait_for(winner, timeout=10.0)
+        assert "<result>done</result>" in winner_msg.content
+    finally:
+        mw._registry.close()
+
+
 # ---------------------------------------------------------------------------
 # Async path (v0.2 native `eval_async`)
 # ---------------------------------------------------------------------------
